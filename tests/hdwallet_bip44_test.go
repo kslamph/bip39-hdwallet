@@ -98,11 +98,11 @@ func TestBIP44Vectors(t *testing.T) {
 			t.Fatalf("DerivePath for account key failed: %v", err)
 		}
 
-		if accountKey.B58Serialize(false) != tv.AccountExtendedPrivateKey {
-			t.Errorf("Account Extended Private Key mismatch for CoinType %d. Got: %s, Want: %s", tv.CoinType, accountKey.B58Serialize(false), tv.AccountExtendedPrivateKey)
+		if accountKey.B58Serialize() != tv.AccountExtendedPrivateKey {
+			t.Errorf("Account Extended Private Key mismatch for CoinType %d. Got: %s, Want: %s", tv.CoinType, accountKey.B58Serialize(), tv.AccountExtendedPrivateKey)
 		}
-		if accountKey.B58Serialize(true) != tv.AccountExtendedPublicKey {
-			t.Errorf("Account Extended Public Key mismatch for CoinType %d. Got: %s, Want: %s", tv.CoinType, accountKey.B58Serialize(true), tv.AccountExtendedPublicKey)
+		if accountKey.B58SerializePublic() != tv.AccountExtendedPublicKey {
+			t.Errorf("Account Extended Public Key mismatch for CoinType %d. Got: %s, Want: %s", tv.CoinType, accountKey.B58SerializePublic(), tv.AccountExtendedPublicKey)
 		}
 
 		// Verify derived addresses

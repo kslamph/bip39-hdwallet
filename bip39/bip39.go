@@ -9,6 +9,18 @@
 //   - Converting mnemonic phrases back to entropy
 //   - Generating seeds from mnemonics with optional passphrases
 //
+// # Compatibility with github.com/tyler-smith/go-bip39
+//
+// This package is a behavioral drop-in replacement for
+// github.com/tyler-smith/go-bip39 v1.1.0 with two documented deviations:
+//
+//  1. Seeds are generated from NFKD-normalized input as required by the BIP39
+//     specification. go-bip39 does not normalize; for pure ASCII mnemonics and
+//     passphrases (including every official test vector) the results are
+//     byte-identical. Only non-ASCII or non-normalized Unicode input differs.
+//  2. Error values are distinct identifiers (see ErrInvalidMnemonic and
+//     friends); errors.Is never matches across the two packages.
+//
 // For more information, see https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki
 package bip39
 
@@ -21,6 +33,7 @@ import (
 	"strings"
 
 	"golang.org/x/crypto/pbkdf2"
+	"golang.org/x/text/unicode/norm"
 )
 
 var (
@@ -39,7 +52,7 @@ var (
 // An error is returned if the given mnemonic is invalid.
 // (Compatibility function for github.com/tyler-smith/go-bip39)
 func EntropyFromMnemonic(mnemonic string) ([]byte, error) {
-	return MnemonicToByteArray(mnemonic)
+	return MnemonicToByteArray(mnemonic, true)
 }
 
 // NewSeedWithErrorChecking creates a hashed seed output given the mnemonic string and a password.
@@ -66,56 +79,47 @@ func GetWordIndex(word string) (int, bool) {
 	return idx, ok
 }
 
-// getBits extracts n bits from a buffer starting at offset (in bits)
-// It assumes the buffer represents a big-endian bit stream.
-func getBits(buf []byte, bitOffset, numBits int) uint32 {
-	var result uint32
-	for i := 0; i < numBits; i++ {
-		byteIndex := (bitOffset + i) / 8
-		bitInByteIndex := (bitOffset + i) % 8
-
-		// Check if we're trying to read beyond the buffer length
-		if byteIndex >= len(buf) {
-			// This case should not happen with correct inputs given length checks prior.
-			// However, to prevent panic, return 0 or an error if this were a public function.
-			// For internal helper, panic might be acceptable or indicates a larger logic error.
-			return 0
-		}
-
-		// Read the bit. Bits are ordered MSB (0) to LSB (7) within a byte.
-		bit := (buf[byteIndex] >> (7 - bitInByteIndex)) & 0x01
-
-		result = (result << 1) | uint32(bit)
-	}
-	return result
+// bitWriter accumulates bits written MSB-first into a byte buffer.
+// It flushes whole bytes as they become available; any remaining partial
+// byte stays pending until flushPad appends it zero-padded to the right.
+type bitWriter struct {
+	buf   []byte
+	acc   uint64 // pending bits, MSB-aligned within nbits
+	nbits uint   // number of pending bits (< 8 between writes)
 }
 
-// indicesToBytes converts 11-bit word indices into a big-endian byte array.
-func indicesToBytes(indices []int, totalBits int) []byte {
-	// Allocate enough bytes to hold all bits.
-	// (totalBits + 7) / 8 ensures correct ceiling division.
-	buf := make([]byte, (totalBits+7)/8)
-
-	for wordNum, index := range indices {
-		for bitInWord := 0; bitInWord < 11; bitInWord++ {
-			// Calculate the global bit position.
-			globalBitPos := wordNum*11 + bitInWord
-
-			// Determine which byte and which bit within that byte this global bit corresponds to.
-			byteIndex := globalBitPos / 8
-			bitInByteIndex := globalBitPos % 8
-
-			// Get the bit from the 11-bit index (from MSB to LSB).
-			// If bitInWord is 0, we want the 10th bit (1<<10). If 10, we want 0th bit (1<<0).
-			bit := (index >> (10 - bitInWord)) & 0x01
-
-			// Set the bit in the buffer. Bits are ordered MSB (0) to LSB (7) within a byte.
-			if bit == 1 {
-				buf[byteIndex] |= (0x01 << (7 - bitInByteIndex))
-			}
-		}
+// writeBits appends the low bits of value to the stream (MSB first).
+func (w *bitWriter) writeBits(value uint64, bits int) {
+	if bits == 0 {
+		return
 	}
-	return buf
+	w.acc = w.acc<<uint(bits) | (value & ((1 << uint(bits)) - 1))
+	w.nbits += uint(bits)
+	for w.nbits >= 8 {
+		w.nbits -= 8
+		w.buf = append(w.buf, byte(w.acc>>w.nbits))
+	}
+	w.acc &= (1 << w.nbits) - 1 // drop consumed high bits
+}
+
+// flushPad appends the pending partial byte, if any, zero-padded to the right.
+func (w *bitWriter) flushPad() {
+	if w.nbits > 0 {
+		w.buf = append(w.buf, byte(w.acc<<(8-w.nbits)))
+		w.acc = 0
+		w.nbits = 0
+	}
+}
+
+// indicesToPackedBytes packs 11-bit word indices into a big-endian bit stream,
+// zero-padding the final partial byte. It returns exactly (totalBits+7)/8 bytes.
+func indicesToPackedBytes(indices []int, totalBits int) []byte {
+	w := &bitWriter{buf: make([]byte, 0, (totalBits+7)/8)}
+	for _, index := range indices {
+		w.writeBits(uint64(index), 11)
+	}
+	w.flushPad()
+	return w.buf
 }
 
 // NewEntropy generates a new cryptographically secure entropy byte slice with the given bit size.
@@ -171,45 +175,35 @@ func NewMnemonic(entropy []byte) (string, error) {
 	// Calculate the checksum by taking the first ENT / 32 bits of the SHA256 hash
 	// where ENT is the entropy length in bits
 	hash := sha256.Sum256(entropy)
-	checksumBitLength := uint(entropyBitLength / 32)
+	checksumBitLength := entropyBitLength / 32
+	totalBitLength := entropyBitLength + checksumBitLength
 
-	// Create a buffer with entropy + checksum
-	entropyWithChecksumBitLen := entropyBitLength + int(checksumBitLength)
-
-	// Create a byte buffer to hold entropy + checksum bits
-	combinedBitsBuffer := make([]byte, (entropyWithChecksumBitLen+7)/8)
-
-	// Copy entropy bytes directly
-	copy(combinedBitsBuffer, entropy)
-
-	// Append checksum bits
-	// For each bit in the checksum, set it in the combinedBitsBuffer
-	for i := 0; i < int(checksumBitLength); i++ {
-		// Get the i-th bit from the checksum byte (MSB to LSB)
-		bit := (hash[0] >> (7 - uint(i))) & 0x01
-
-		// Calculate the global position for this checksum bit
-		globalBitPos := entropyBitLength + i
-
-		// Set the bit in the combined buffer
-		byteIndex := globalBitPos / 8
-		bitInByteIndex := globalBitPos % 8
-
-		if bit == 1 {
-			combinedBitsBuffer[byteIndex] |= (0x01 << (7 - bitInByteIndex))
-		}
+	// Pack entropy bytes followed by the checksum bits into a byte buffer.
+	w := &bitWriter{buf: make([]byte, 0, (totalBitLength+7)/8)}
+	for _, b := range entropy {
+		w.writeBits(uint64(b), 8)
 	}
+	checksum := hash[0] >> (8 - checksumBitLength)
+	w.writeBits(uint64(checksum), checksumBitLength)
+	w.flushPad()
 
 	// Calculate the number of words needed
-	wordCount := entropyWithChecksumBitLen / 11
+	wordCount := totalBitLength / 11
 
-	// Generate the mnemonic words
+	// Extract 11-bit word indices from the packed buffer
 	words := make([]string, wordCount)
-	for i := 0; i < wordCount; i++ {
-		// Extract the 11-bit word index using the corrected getBits
-		wordIdx := getBits(combinedBitsBuffer, i*11, 11)
+	var acc uint64
+	var nbits uint
+	bi := 0
+	for i := range words {
+		for nbits < 11 {
+			acc = acc<<8 | uint64(w.buf[bi])
+			bi++
+			nbits += 8
+		}
+		nbits -= 11
+		wordIdx := uint32(acc>>nbits) & 0x7FF
 
-		// Convert to word
 		if int(wordIdx) >= len(Wordlist) {
 			return "", ErrInvalidMnemonic
 		}
@@ -219,22 +213,32 @@ func NewMnemonic(entropy []byte) (string, error) {
 	return strings.Join(words, " "), nil
 }
 
-// MnemonicToByteArray converts a mnemonic phrase back to its original entropy bytes.
+// MnemonicToByteArray converts a mnemonic phrase back to its entropy.
 // This function implements the reverse of the BIP39 mnemonic generation process:
 //  1. Validate the mnemonic word count (12, 15, 18, 21, or 24 words)
 //  2. Map each word to its index in the BIP39 wordlist
-//  3. Convert indices to bit stream
+//  3. Convert indices to a bit stream
 //  4. Split bit stream into entropy and checksum portions
-//  5. Verify checksum is correct
-//  6. Return the original entropy bytes
+//  5. Verify the checksum is correct
+//  6. Return the result
+//
+// The output format matches github.com/tyler-smith/go-bip39 exactly:
+// the mnemonic encodes an integer whose big-endian bytes are returned,
+// left-padded to (entropy bytes + 1). For 12/15/18/21 words this differs
+// from a plain "entropy || checksum" concatenation by a right-shift of
+// (totalBits % 8) bits — a documented go-bip39 quirk replicated here.
+// Default output is therefore 17, 21, 25, 29 or 33 bytes;
+// with raw=true only the original entropy is returned
+// (16, 20, 24, 28 or 32 bytes respectively).
 //
 // Parameters:
 //
 //	mnemonic: The mnemonic phrase to convert (12, 15, 18, 21, or 24 words)
+//	raw: optional variadic flag; when set to true only the raw entropy bytes are returned
 //
 // Returns:
 //
-//	[]byte: The original entropy bytes
+//	[]byte: 默认为「熵+校验和」打包字节；raw=true 时为原始熵
 //	error: ErrMnemonicLength for invalid word count, ErrInvalidMnemonic for invalid words or checksum
 func MnemonicToByteArray(mnemonic string, raw ...bool) ([]byte, error) {
 	words := strings.Fields(mnemonic)
@@ -255,60 +259,63 @@ func MnemonicToByteArray(mnemonic string, raw ...bool) ([]byte, error) {
 		indices[i] = index
 	}
 
-	// Calculate total bits (entropy + checksum)
+	// Total bits (entropy + checksum) and their split
 	totalBits := wordsLength * 11
+	checksumBitLength := totalBits / 33
+	entropyBitLength := totalBits - checksumBitLength
 
-	// Reconstruct the bit buffer from indices
-	combinedBitsBuffer := indicesToBytes(indices, totalBits)
+	// Reconstruct the packed bit buffer from indices (final partial byte zero-padded)
+	packed := indicesToPackedBytes(indices, totalBits)
 
-	// Determine entropy and checksum bit lengths
-	entropyBitLength := (wordsLength * 11) - (wordsLength * 11 / 33) // Recalculate based on word length
-	checksumBitLength := wordsLength * 11 / 33                       // Recalculate based on word length
-
-	// Extract entropy bytes from the combined buffer.
+	// Extract the entropy portion.
 	entropyBytes := make([]byte, entropyBitLength/8)
+	copy(entropyBytes, packed)
 
-	for i := 0; i < entropyBitLength; i++ {
-		byteIndex := i / 8
-		bitInByteIndex := i % 8
-		bit := getBits(combinedBitsBuffer, i, 1) // Get 1 bit at a time
-		if bit == 1 {
-			entropyBytes[byteIndex] |= (0x01 << (7 - bitInByteIndex))
-		}
-	}
+	// Verify the checksum: the expected value is the top checksumBitLength bits
+	// of SHA256(entropy)[0]; the actual value occupies the same positions right
+	// after the entropy in the packed stream.
+	expectedChecksumValue := uint32(sha256.Sum256(entropyBytes)[0] >> (8 - checksumBitLength))
+	actualChecksumValue := uint32(packed[entropyBitLength/8] >> (8 - checksumBitLength))
 
-	// Calculate the expected checksum from the extracted entropy.
-	expectedHash := sha256.Sum256(entropyBytes)
-	expectedChecksumValue := uint32(expectedHash[0] >> (8 - checksumBitLength))
-
-	// Extract the actual checksum bits from the combinedBitsBuffer.
-	actualChecksumValue := uint32(0)
-	for i := 0; i < int(checksumBitLength); i++ {
-		bit := getBits(combinedBitsBuffer, entropyBitLength+i, 1) // Get 1 bit at a time from checksum part
-		actualChecksumValue = (actualChecksumValue << 1) | bit
-	}
-
-	// Verify the checksum
 	if actualChecksumValue != expectedChecksumValue {
 		return nil, ErrInvalidMnemonic
 	}
 
-	// If raw parameter is provided and is true, return raw entropy without checksum
+	// raw=true: return only the original entropy (go-bip39 compatible).
 	if len(raw) > 0 && raw[0] {
 		return entropyBytes, nil
 	}
 
-	// Return checksummed entropy bytes (default behavior)
-	// For compatibility, we need to return the full checksummed bytes
-	// but our implementation already validates the checksum, so we can return the full buffer
-	// with the checksum portion that was validated
-	return entropyBytes, nil
+	// Default: return the full checksummed data, matching go-bip39 byte-for-byte.
+	// go-bip39 builds the output as the big-endian encoding of the word-stream
+	// integer, left-padded to len(entropy)+1 bytes. When totalBits is not a
+	// multiple of 8 this is equivalent to shifting the packed stream right by
+	// (totalBits % 8) bits with zero fill (for 24 words no shift occurs).
+	shift := uint(totalBits % 8)
+	checksummedBytes := make([]byte, len(entropyBytes)+1)
+	copy(checksummedBytes, packed)
+	if shift > 0 {
+		for i := len(checksummedBytes) - 1; i >= 0; i-- {
+			cur := checksummedBytes[i]
+			checksummedBytes[i] = cur >> shift
+			if i > 0 {
+				checksummedBytes[i] |= packed[i-1] << (8 - shift)
+			}
+		}
+	}
+	return checksummedBytes, nil
 }
 
 // NewSeed generates a new seed from the given mnemonic and passphrase using PBKDF2.
 // This function implements the BIP39 seed generation algorithm:
 //   - Uses PBKDF2 with HMAC-SHA512, 2048 rounds, and 64-byte output
 //   - Salt is "mnemonic" + passphrase (passphrase can be empty)
+//   - Both the mnemonic and the passphrase are NFKD-normalized before hashing,
+//     as required by the BIP39 specification
+//
+// Note: unlike github.com/tyler-smith/go-bip39, which hashes its input verbatim,
+// this function normalizes first. Results are identical for pure ASCII input
+// (including all official test vectors) but may differ for non-ASCII input.
 //
 // Parameters:
 //
@@ -319,8 +326,8 @@ func MnemonicToByteArray(mnemonic string, raw ...bool) ([]byte, error) {
 //
 //	[]byte: The 64-byte seed that can be used for HD wallet key derivation
 func NewSeed(mnemonic, passphrase string) []byte {
-	salt := "mnemonic" + passphrase
-	seed := pbkdf2.Key([]byte(mnemonic), []byte(salt), 2048, 64, sha512.New)
+	salt := "mnemonic" + norm.NFKD.String(passphrase)
+	seed := pbkdf2.Key(norm.NFKD.Bytes([]byte(mnemonic)), []byte(salt), 2048, 64, sha512.New)
 	return seed
 }
 

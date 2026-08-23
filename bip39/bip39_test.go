@@ -28,71 +28,65 @@ func TestNewEntropy(t *testing.T) {
 	}
 }
 
-// TestGetBits tests the getBits helper function
-func TestGetBits(t *testing.T) {
-	// Test case 1: Simple bit extraction
-	buf := []byte{0b10110101, 0b11001010}
+// TestBitWriter tests the bitWriter helper's writeBits/flushPad behavior
+func TestBitWriter(t *testing.T) {
+	w := &bitWriter{}
+	// Write 0b10110101 as 8 bits
+	w.writeBits(0b10110101, 8)
+	// Write 4 bits of 0b1100 followed by 4 bits of 0b1010
+	w.writeBits(0b1100, 4)
+	w.writeBits(0b1010, 4)
+	// Write 11 bits of 0b11111110000 (leaves 3 bits pending)
+	w.writeBits(0b11111110000, 11)
 
-	// Extract 4 bits starting at bit offset 0 (should get 0b1011 = 11)
-	result := getBits(buf, 0, 4)
-	if result != 11 {
-		t.Errorf("getBits(buf, 0, 4) = %d; want 11", result)
+	if len(w.buf) != 3 {
+		t.Fatalf("bitWriter emitted %d bytes; want 3", len(w.buf))
+	}
+	if w.buf[0] != 0b10110101 || w.buf[1] != 0b11001010 || w.buf[2] != 0b11111110 {
+		t.Errorf("bitWriter bytes = %08b %08b %08b", w.buf[0], w.buf[1], w.buf[2])
+	}
+	if w.nbits != 3 {
+		t.Errorf("pending bits = %d; want 3", w.nbits)
 	}
 
-	// Extract 4 bits starting at bit offset 4 (should get 0b0101 = 5)
-	result = getBits(buf, 4, 4)
-	if result != 5 {
-		t.Errorf("getBits(buf, 4, 4) = %d; want 5", result)
+	// Flush pads the pending bits with zeros on the right
+	w.flushPad()
+	if len(w.buf) != 4 || w.buf[3] != 0 {
+		t.Errorf("flushPad result = % x; want trailing zero-padded byte", w.buf)
 	}
-
-	// Extract 8 bits starting at bit offset 0 (should get 0b10110101 = 181)
-	result = getBits(buf, 0, 8)
-	if result != 181 {
-		t.Errorf("getBits(buf, 0, 8) = %d; want 181", result)
-	}
-
-	// Extract 1 bit starting at bit offset 1 (should get 0b0 = 0)
-	result = getBits(buf, 1, 1)
-	if result != 0 {
-		t.Errorf("getBits(buf, 1, 1) = %d; want 0", result)
-	}
-
-	// Extract 1 bit starting at bit offset 2 (should get 0b1 = 1)
-	result = getBits(buf, 2, 1)
-	if result != 1 {
-		t.Errorf("getBits(buf, 2, 1) = %d; want 1", result)
-	}
-
-	// Test edge case: reading beyond buffer (should return 0)
-	result = getBits(buf, 20, 1)
-	if result != 0 {
-		t.Errorf("getBits(buf, 20, 1) = %d; want 0", result)
+	if w.nbits != 0 || w.acc != 0 {
+		t.Errorf("flushPad left nbits=%d acc=%d; want 0/0", w.nbits, w.acc)
 	}
 }
 
-// TestIndicesToBytes tests the indicesToBytes helper function
-func TestIndicesToBytes(t *testing.T) {
-	// Test case 1: Simple conversion
-	indices := []int{0, 1, 2}             // 0b00000000000 0b00000000001 0b00000000010
-	result := indicesToBytes(indices, 33) // 3 indices * 11 bits = 33 bits
-
-	// Expected: 0b00000000 0b00000000 0b00000000 0b00000010
-	// First byte: 0b00000000 = 0
-	// Second byte: 0b00000000 = 0
-	// Third byte: 0b00000000 = 0
-	// Fourth byte: 0b00000010 = 2 (only the last bit from the third index)
-
-	if len(result) != 5 { // (33+7)/8 = 5 bytes
-		t.Errorf("indicesToBytes result length = %d; want 5", len(result))
+// TestIndicesToPackedBytes tests the indicesToPackedBytes helper function
+func TestIndicesToPackedBytes(t *testing.T) {
+	// 12-word mnemonic encodes 132 bits into 17 bytes (final partial byte padded)
+	indices := make([]int, 12) // all zero -> all zero bytes
+	result := indicesToPackedBytes(indices, 132)
+	if len(result) != 17 {
+		t.Errorf("indicesToPackedBytes result length = %d; want 17", len(result))
+	}
+	for i, b := range result {
+		if b != 0 {
+			t.Errorf("indicesToPackedBytes[%d] = %d; want 0", i, b)
+		}
 	}
 
-	// Test case 2: More complex conversion
-	indices = []int{2047, 1024, 512} // 0b11111111111 0b10000000000 0b01000000000
-	result = indicesToBytes(indices, 33)
-
-	// Check that we have the right number of bytes
-	if len(result) != 5 {
-		t.Errorf("indicesToBytes result length = %d; want 5", len(result))
+	// Max indices set every bit of the stream
+	maxIndices := make([]int, 12)
+	for i := range maxIndices {
+		maxIndices[i] = 2047
+	}
+	result = indicesToPackedBytes(maxIndices, 132)
+	// First 16 bytes must be all ones; the final byte holds the top 4 bits
+	for i := 0; i < 16; i++ {
+		if result[i] != 0xff {
+			t.Errorf("indicesToPackedBytes[%d] = %#x; want 0xff", i, result[i])
+		}
+	}
+	if result[16] != 0xf0 {
+		t.Errorf("indicesToPackedBytes[16] = %#x; want 0xf0", result[16])
 	}
 }
 
@@ -263,7 +257,8 @@ func TestMnemonicToByteArray(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		entropy, err := MnemonicToByteArray(tc.mnemonic)
+		// raw=true returns the original entropy per the BIP39 spec.
+		entropy, err := MnemonicToByteArray(tc.mnemonic, true)
 		if err != nil {
 			t.Errorf("MnemonicToByteArray(%s) error: %v", tc.mnemonic, err)
 			continue
@@ -299,6 +294,42 @@ func TestNewSeed(t *testing.T) {
 	seed := NewSeed(mnemonic, passphrase)
 	if !bytes.Equal(seed, expectedSeed) {
 		t.Errorf("NewSeed() = %x; want %x", seed, expectedSeed)
+	}
+}
+
+// TestNewSeedNFKDNormalization verifies that NFKD normalization is applied to
+// the passphrase: canonically equivalent (but byte-different) inputs must
+// produce identical seeds.
+func TestNewSeedNFKDNormalization(t *testing.T) {
+	mnemonic := "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+
+	// "café" in NFC (precomposed é = U+00E9) vs NFD (e + U+0301).
+	passNFC := "caf\u00e9"
+	passNFD := "cafe\u0301"
+	if passNFC == passNFD {
+		t.Fatal("test setup error: passphrases should differ at byte level")
+	}
+
+	seedNFC := NewSeed(mnemonic, passNFC)
+	seedNFD := NewSeed(mnemonic, passNFD)
+	if !bytes.Equal(seedNFC, seedNFD) {
+		t.Error("NewSeed must produce identical seeds for NFC/NFD equivalent passphrases")
+	}
+
+	// Same property for NewSeedWithErrorChecking.
+	seedWC1, err := NewSeedWithErrorChecking(mnemonic, passNFC)
+	if err != nil {
+		t.Fatalf("NewSeedWithErrorChecking(NFC) error: %v", err)
+	}
+	seedWC2, err := NewSeedWithErrorChecking(mnemonic, passNFD)
+	if err != nil {
+		t.Fatalf("NewSeedWithErrorChecking(NFD) error: %v", err)
+	}
+	if !bytes.Equal(seedWC1, seedWC2) {
+		t.Error("NewSeedWithErrorChecking must produce identical seeds for NFC/NFD equivalent passphrases")
+	}
+	if !bytes.Equal(seedNFC, seedWC1) {
+		t.Error("NewSeed and NewSeedWithErrorChecking must agree on valid mnemonics")
 	}
 }
 
@@ -345,27 +376,37 @@ func TestMnemonicToByteArrayEdgeCases(t *testing.T) {
 	// Test with valid mnemonic but different raw parameter values
 	mnemonic := "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
 
-	// Test without raw parameter
-	entropy1, err := MnemonicToByteArray(mnemonic)
+	// Default output is the go-bip39-compatible checksummed form: 17 bytes.
+	packed1, err := MnemonicToByteArray(mnemonic)
 	if err != nil {
 		t.Errorf("MnemonicToByteArray without raw parameter failed: %v", err)
 	}
 
-	// Test with raw parameter set to false
-	entropy2, err := MnemonicToByteArray(mnemonic, false)
+	// Explicit false behaves identically to omitting the parameter.
+	packed2, err := MnemonicToByteArray(mnemonic, false)
 	if err != nil {
 		t.Errorf("MnemonicToByteArray with raw=false failed: %v", err)
 	}
 
-	// Test with raw parameter set to true
-	entropy3, err := MnemonicToByteArray(mnemonic, true)
+	// raw=true returns only the original entropy: 16 bytes.
+	rawEntropy, err := MnemonicToByteArray(mnemonic, true)
 	if err != nil {
 		t.Errorf("MnemonicToByteArray with raw=true failed: %v", err)
 	}
 
-	// All should return the same length
-	if len(entropy1) != len(entropy2) || len(entropy2) != len(entropy3) {
-		t.Error("All calls should return entropy of the same length")
+	if len(packed1) != 17 || len(packed2) != 17 {
+		t.Errorf("default output length = %d/%d; want 17/17", len(packed1), len(packed2))
+	}
+	if !bytes.Equal(packed1, packed2) {
+		t.Error("default call and raw=false should return identical results")
+	}
+	if len(rawEntropy) != 16 {
+		t.Errorf("raw=true output length = %d; want 16", len(rawEntropy))
+	}
+	// The packed form starts with the shifted entropy stream; its tail must not
+	// be confused with raw entropy.
+	if bytes.Equal(packed1[:16], rawEntropy) && rawEntropy[0] != 0x00 {
+		t.Error("default output prefix unexpectedly equals raw entropy for this vector")
 	}
 }
 
@@ -408,38 +449,39 @@ func TestNewEntropyError(t *testing.T) {
 	}
 }
 
-// TestMnemonicToByteArrayRawParameter tests that our extended MnemonicToByteArray function
-// correctly handles the optional raw parameter
+// TestMnemonicToByteArrayRawParameter tests the go-bip39-compatible semantics
+// of the optional raw parameter
 func TestMnemonicToByteArrayRawParameter(t *testing.T) {
 	mnemonic := "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
 
-	// Test without raw parameter (should work as before)
-	entropy1, err := MnemonicToByteArray(mnemonic)
+	// Default call returns the checksummed form (17 bytes).
+	packed1, err := MnemonicToByteArray(mnemonic)
 	if err != nil {
 		t.Errorf("MnemonicToByteArray without raw parameter failed: %v", err)
 	}
 
-	// Test with raw parameter set to false (should work same as without parameter)
-	entropy2, err := MnemonicToByteArray(mnemonic, false)
+	// Explicit false behaves identically to omitting the parameter.
+	packed2, err := MnemonicToByteArray(mnemonic, false)
 	if err != nil {
 		t.Errorf("MnemonicToByteArray with raw=false failed: %v", err)
 	}
 
-	// Test with raw parameter set to true (should work same as without parameter in our implementation)
-	entropy3, err := MnemonicToByteArray(mnemonic, true)
+	// raw=true returns only the original entropy (16 bytes), like go-bip39.
+	rawEntropy, err := MnemonicToByteArray(mnemonic, true)
 	if err != nil {
 		t.Errorf("MnemonicToByteArray with raw=true failed: %v", err)
 	}
 
-	// All should return the same result in our implementation
-	if len(entropy1) != len(entropy2) || len(entropy2) != len(entropy3) {
-		t.Error("All calls should return entropy of the same length")
+	if len(packed1) != 17 || len(packed2) != 17 {
+		t.Errorf("default output length = %d/%d; want 17/17", len(packed1), len(packed2))
+	}
+	if len(rawEntropy) != 16 {
+		t.Errorf("raw=true output length = %d; want 16", len(rawEntropy))
 	}
 
-	// First two should be identical
-	for i := range entropy1 {
-		if entropy1[i] != entropy2[i] {
-			t.Errorf("entropy1[%d] != entropy2[%d]: %x != %x", i, i, entropy1[i], entropy2[i])
+	for i := range packed1 {
+		if packed1[i] != packed2[i] {
+			t.Errorf("packed1[%d] != packed2[%d]: %x != %x", i, i, packed1[i], packed2[i])
 		}
 	}
 }

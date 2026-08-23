@@ -24,6 +24,26 @@ This package maintains API compatibility with the deleted packages, including al
 
 Search terms: go-bip39, go-ethereum-hdwallet, BIP39 migration, HD wallet replacement
 
+## Compatibility with tyler-smith/go-bip39
+
+The `bip39` package is a behavioral drop-in replacement for `github.com/tyler-smith/go-bip39` v1.1.0. Its output is verified byte-for-byte against that library by a generated golden test suite (`bip39/go_bip39_golden_test.go`) covering all official BIP39 test vectors.
+
+Documented deviations:
+
+1. **NFKD normalization (intentional, spec-compliant).** `NewSeed` and `NewSeedWithErrorChecking` NFKD-normalize the mnemonic and passphrase as required by the BIP39 specification; go-bip39 hashes its input verbatim. Results are identical for pure ASCII input (including every official test vector) and differ only for non-ASCII or non-normalized Unicode input — where this implementation matches Trezor and other reference wallets.
+2. **Error values.** Error identifiers are distinct (e.g. `ErrInvalidMnemonic` vs go-bip39's differently-worded error); `errors.Is` never matches across the two packages.
+3. **English wordlist only.** go-bip39's `SetWordList` and multi-language wordlists are not provided.
+4. **Stricter validation.** Mnemonics containing words outside the wordlist produce an error instead of silently decoding to index 0.
+
+`MnemonicToByteArray` output formats match go-bip39 exactly:
+
+| Call | Returns | 12 words | 15 | 18 | 21 | 24 |
+|---|---|---|---|---|---|---|
+| default / `raw=false` | checksummed integer encoding of the word stream¹ | 17 | 21 | 25 | 29 | 33 |
+| `raw=true` | original entropy | 16 | 20 | 24 | 28 | 32 |
+
+> ¹ For 12/15/18/21 words the checksummed form is the big-endian encoding of the encoded integer left-padded to entropy-length+1 — i.e. the packed bit stream shifted right by `(totalBits % 8)` bits. This historical quirk of go-bip39 is replicated byte-for-byte.
+
 
 ## Packages
 
@@ -79,8 +99,12 @@ import "github.com/kslamph/bip39-hdwallet/hdwallet"
 
 - Create master keys from seeds
 - Derive child keys (normal and hardened)
-- Derive keys using derivation paths
+- Derive keys using derivation paths (strict grammar: empty segments and out-of-range indices are rejected)
 - Support for BIP44 standard paths
+- Serialization to Base58Check (`B58Serialize` / `B58SerializePublic`)
+- Wallet Import Format export with mainnet/testnet support (`ToWIF`)
+
+`Key` is immutable: accessor methods return defensive copies of internal slices, and `String()` exposes only non-secret metadata (never key material). Private keys must be read explicitly via `PrivateKey`, `PrivateKeyHex`, or `ToECDSA`.
 
 #### Example Usage
 
@@ -102,6 +126,16 @@ accountKey, err := masterKey.DerivePath("m/44'/0'/0'/0/0")
 if err != nil {
     log.Fatal(err)
 }
+
+// Serialize as xprv/xpub (the format follows the key's own state)
+xprv := accountKey.B58Serialize()      // extended private key
+xpub := accountKey.B58SerializePublic() // extended public key
+
+// Export as WIF (Mainnet by default, or hdwallet.Testnet)
+wif, err := accountKey.ToWIF()
+
+// Read metadata safely — String() never prints secret material
+fmt.Println(accountKey) // hdwallet.Key{private:true, depth:5, index:0, ...}
 ```
 
 ## Installation
@@ -113,6 +147,11 @@ go get github.com/kslamph/bip39-hdwallet
 ## Security
 
 This implementation follows the BIP39, BIP32, and BIP44 specifications exactly. It uses cryptographic secure random number generation and industry standard hashing algorithms.
+
+- **Never log private keys.** `String()` only outputs non-secret metadata; use `PrivateKeyHex()` when you deliberately need the private key.
+- **Derivation path parsing is strict**: malformed paths such as `"m//0"` or indices beyond `2147483647` return `ErrInvalidPath` instead of being silently accepted.
+- Child-key arithmetic uses constant-time modular scalar operations (`secp256k1.ModNScalar`).
+- This library has not been independently audited; review it carefully before production use with real funds.
 
 ## High Test Coverage
 

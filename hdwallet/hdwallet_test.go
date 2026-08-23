@@ -3,6 +3,7 @@ package hdwallet
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"strings"
 	"testing"
 
@@ -22,7 +23,7 @@ func TestNewMasterKey(t *testing.T) {
 	}
 
 	// Check that the master key is private
-	if !masterKey.IsPrivate {
+	if !masterKey.IsPrivate() {
 		t.Error("Master key should be private")
 	}
 
@@ -36,24 +37,24 @@ func TestNewMasterKey(t *testing.T) {
 	}
 
 	// Check the chain code length
-	if len(masterKey.ChainCode) != 32 {
-		t.Errorf("Chain code length = %d; want 32", len(masterKey.ChainCode))
+	if len(masterKey.ChainCode()) != 32 {
+		t.Errorf("Chain code length = %d; want 32", len(masterKey.ChainCode()))
 	}
 
 	// Check the depth
-	if masterKey.Depth != 0 {
-		t.Errorf("Master key depth = %d; want 0", masterKey.Depth)
+	if masterKey.Depth() != 0 {
+		t.Errorf("Master key depth = %d; want 0", masterKey.Depth())
 	}
 
 	// Check the index
-	if masterKey.Index != 0 {
-		t.Errorf("Master key index = %d; want 0", masterKey.Index)
+	if masterKey.Index() != 0 {
+		t.Errorf("Master key index = %d; want 0", masterKey.Index())
 	}
 
 	// Check the parent fingerprint
 	expectedParentFingerprint := []byte{0x00, 0x00, 0x00, 0x00}
-	if !bytes.Equal(masterKey.ParentFingerprint, expectedParentFingerprint) {
-		t.Errorf("Master key parent fingerprint = %x; want %x", masterKey.ParentFingerprint, expectedParentFingerprint)
+	if !bytes.Equal(masterKey.ParentFingerprint(), expectedParentFingerprint) {
+		t.Errorf("Master key parent fingerprint = %x; want %x", masterKey.ParentFingerprint(), expectedParentFingerprint)
 	}
 }
 
@@ -96,23 +97,23 @@ func TestDerive(t *testing.T) {
 	}
 
 	// Check that the child key is private
-	if !childKey.IsPrivate {
+	if !childKey.IsPrivate() {
 		t.Error("Child key should be private")
 	}
 
 	// Check the depth
-	if childKey.Depth != 1 {
-		t.Errorf("Child key depth = %d; want 1", childKey.Depth)
+	if childKey.Depth() != 1 {
+		t.Errorf("Child key depth = %d; want 1", childKey.Depth())
 	}
 
 	// Check the index
-	if childKey.Index != 0 {
-		t.Errorf("Child key index = %d; want 0", childKey.Index)
+	if childKey.Index() != 0 {
+		t.Errorf("Child key index = %d; want 0", childKey.Index())
 	}
 
 	// Check that the parent fingerprint is set
-	if len(childKey.ParentFingerprint) != 4 {
-		t.Errorf("Child key parent fingerprint length = %d; want 4", len(childKey.ParentFingerprint))
+	if len(childKey.ParentFingerprint()) != 4 {
+		t.Errorf("Child key parent fingerprint length = %d; want 4", len(childKey.ParentFingerprint()))
 	}
 }
 
@@ -136,11 +137,11 @@ func TestDeriveEdgeCases(t *testing.T) {
 	// Create a public key with invalid data
 	invalidPublicKey := &Key{
 		keyData:           []byte("invalid"), // Invalid public key data
-		ChainCode:         masterKey.ChainCode,
-		Depth:             masterKey.Depth,
-		Index:             masterKey.Index,
-		ParentFingerprint: masterKey.ParentFingerprint,
-		IsPrivate:         false,
+		chainCode:         masterKey.ChainCode(),
+		depth:             masterKey.Depth(),
+		index:             masterKey.Index(),
+		parentFingerprint: masterKey.ParentFingerprint(),
+		isPrivate:         false,
 	}
 
 	// Try to derive a normal child from the invalid public key
@@ -167,11 +168,11 @@ func TestDeriveErrors(t *testing.T) {
 	// Create a public key
 	publicKey := &Key{
 		keyData:           masterKey.PublicKey(),
-		ChainCode:         masterKey.ChainCode,
-		Depth:             masterKey.Depth,
-		Index:             masterKey.Index,
-		ParentFingerprint: masterKey.ParentFingerprint,
-		IsPrivate:         false,
+		chainCode:         masterKey.ChainCode(),
+		depth:             masterKey.Depth(),
+		index:             masterKey.Index(),
+		parentFingerprint: masterKey.ParentFingerprint(),
+		isPrivate:         false,
 	}
 
 	// Try to derive a hardened child from the public key
@@ -285,26 +286,37 @@ func TestString(t *testing.T) {
 		t.Fatalf("NewMasterKey() error: %v", err)
 	}
 
-	// Test String method on private key
+	// Test String method on private key: it must be non-empty metadata but
+	// must NOT leak the private key bytes.
 	str := masterKey.String()
 	if str == "" {
 		t.Error("String() returned empty string for private key")
+	}
+	privHex := hex.EncodeToString(masterKey.keyData)
+	if strings.Contains(str, privHex) {
+		t.Error("String() leaked private key material")
+	}
+	if !strings.Contains(str, "private:true") {
+		t.Errorf("String() = %q; want it to contain private:true", str)
 	}
 
 	// Test String method on public key
 	// Create a public key by deriving a child and converting to public
 	publicKey := &Key{
 		keyData:           masterKey.PublicKey(),
-		ChainCode:         masterKey.ChainCode,
-		Depth:             masterKey.Depth,
-		Index:             masterKey.Index,
-		ParentFingerprint: masterKey.ParentFingerprint,
-		IsPrivate:         false,
+		chainCode:         masterKey.ChainCode(),
+		depth:             masterKey.Depth(),
+		index:             masterKey.Index(),
+		parentFingerprint: masterKey.ParentFingerprint(),
+		isPrivate:         false,
 	}
 
 	publicStr := publicKey.String()
 	if publicStr == "" {
 		t.Error("String() returned empty string for public key")
+	}
+	if !strings.Contains(publicStr, "private:false") {
+		t.Errorf("String() = %q; want it to contain private:false", publicStr)
 	}
 }
 
@@ -342,15 +354,15 @@ func TestB58Serialize(t *testing.T) {
 	}
 
 	// Test B58Serialize method for private key
-	privateKey := masterKey.B58Serialize(false)
+	privateKey := masterKey.B58Serialize()
 	if privateKey == "" {
-		t.Error("B58Serialize(false) returned empty string")
+		t.Error("B58Serialize() returned empty string")
 	}
 
 	// Test B58Serialize method for public key
-	publicKey := masterKey.B58Serialize(true)
+	publicKey := masterKey.B58SerializePublic()
 	if publicKey == "" {
-		t.Error("B58Serialize(true) returned empty string")
+		t.Error("B58SerializePublic() returned empty string")
 	}
 
 	// Verify that the keys start with the expected prefixes
@@ -391,11 +403,11 @@ func TestToWIF(t *testing.T) {
 	// Create a public key by deriving a child and converting to public
 	publicKey := &Key{
 		keyData:           masterKey.PublicKey(),
-		ChainCode:         masterKey.ChainCode,
-		Depth:             masterKey.Depth,
-		Index:             masterKey.Index,
-		ParentFingerprint: masterKey.ParentFingerprint,
-		IsPrivate:         false,
+		chainCode:         masterKey.ChainCode(),
+		depth:             masterKey.Depth(),
+		index:             masterKey.Index(),
+		parentFingerprint: masterKey.ParentFingerprint(),
+		isPrivate:         false,
 	}
 
 	_, err = publicKey.ToWIF()
@@ -430,11 +442,11 @@ func TestPrivateKey(t *testing.T) {
 	// Test PrivateKey on a public key (should fail)
 	publicKey := &Key{
 		keyData:           masterKey.PublicKey(),
-		ChainCode:         masterKey.ChainCode,
-		Depth:             masterKey.Depth,
-		Index:             masterKey.Index,
-		ParentFingerprint: masterKey.ParentFingerprint,
-		IsPrivate:         false,
+		chainCode:         masterKey.ChainCode(),
+		depth:             masterKey.Depth(),
+		index:             masterKey.Index(),
+		parentFingerprint: masterKey.ParentFingerprint(),
+		isPrivate:         false,
 	}
 	_, err = publicKey.PrivateKey()
 	if err == nil {
@@ -496,11 +508,11 @@ func TestToECDSA(t *testing.T) {
 	// Test ToECDSA method on public key (should fail)
 	publicKey := &Key{
 		keyData:           masterKey.PublicKey(),
-		ChainCode:         masterKey.ChainCode,
-		Depth:             masterKey.Depth,
-		Index:             masterKey.Index,
-		ParentFingerprint: masterKey.ParentFingerprint,
-		IsPrivate:         false,
+		chainCode:         masterKey.ChainCode(),
+		depth:             masterKey.Depth(),
+		index:             masterKey.Index(),
+		parentFingerprint: masterKey.ParentFingerprint(),
+		isPrivate:         false,
 	}
 
 	_, err = publicKey.ToECDSA()
@@ -550,11 +562,11 @@ func TestPublicKeyEdgeCases(t *testing.T) {
 	// Test PublicKey on a public key (should return the same key)
 	publicKey := &Key{
 		keyData:           masterKey.PublicKey(),
-		ChainCode:         masterKey.ChainCode,
-		Depth:             masterKey.Depth,
-		Index:             masterKey.Index,
-		ParentFingerprint: masterKey.ParentFingerprint,
-		IsPrivate:         false,
+		chainCode:         masterKey.ChainCode(),
+		depth:             masterKey.Depth(),
+		index:             masterKey.Index(),
+		parentFingerprint: masterKey.ParentFingerprint(),
+		isPrivate:         false,
 	}
 
 	pubKey2 := publicKey.PublicKey()
@@ -579,11 +591,11 @@ func TestDeriveAdditionalEdgeCases(t *testing.T) {
 	// Test derivation of hardened child from public key (should fail)
 	publicKey := &Key{
 		keyData:           masterKey.PublicKey(),
-		ChainCode:         masterKey.ChainCode,
-		Depth:             masterKey.Depth,
-		Index:             masterKey.Index,
-		ParentFingerprint: masterKey.ParentFingerprint,
-		IsPrivate:         false,
+		chainCode:         masterKey.ChainCode(),
+		depth:             masterKey.Depth(),
+		index:             masterKey.Index(),
+		parentFingerprint: masterKey.ParentFingerprint(),
+		isPrivate:         false,
 	}
 
 	_, err = publicKey.Derive(HardenedKeyStart) // 0x80000000
@@ -615,7 +627,6 @@ func TestDerivePathEdgeCases(t *testing.T) {
 		expected string
 	}{
 		{"m", "m"},
-		{"/", "/"},
 		{"", ""},
 		{"m/0", "m/0"},
 		{"m/0'", "m/0'"},
@@ -632,12 +643,13 @@ func TestDerivePathEdgeCases(t *testing.T) {
 		}
 	}
 
-	// Test invalid path formats
+	// Test invalid path formats (including empty segments, which are now rejected)
 	invalidPaths := []string{
 		"invalid/path",
 		"m/invalid",
 		"m/invalid'",
 		"m/invalidH",
+		"/",
 	}
 
 	for _, path := range invalidPaths {
@@ -662,14 +674,14 @@ func TestB58SerializeEdgeCases(t *testing.T) {
 	}
 
 	// Test serialization with both isPublic=true and isPublic=false
-	privateKey := masterKey.B58Serialize(false)
+	privateKey := masterKey.B58Serialize()
 	if privateKey == "" {
-		t.Error("B58Serialize(false) returned empty string")
+		t.Error("B58Serialize() returned empty string")
 	}
 
-	publicKey := masterKey.B58Serialize(true)
+	publicKey := masterKey.B58SerializePublic()
 	if publicKey == "" {
-		t.Error("B58Serialize(true) returned empty string")
+		t.Error("B58SerializePublic() returned empty string")
 	}
 
 	// Verify that the keys start with the expected prefixes
@@ -707,11 +719,11 @@ func TestToWIFEdgeCases(t *testing.T) {
 	// Test ToWIF on public key (should fail)
 	publicKey := &Key{
 		keyData:           masterKey.PublicKey(),
-		ChainCode:         masterKey.ChainCode,
-		Depth:             masterKey.Depth,
-		Index:             masterKey.Index,
-		ParentFingerprint: masterKey.ParentFingerprint,
-		IsPrivate:         false,
+		chainCode:         masterKey.ChainCode(),
+		depth:             masterKey.Depth(),
+		index:             masterKey.Index(),
+		parentFingerprint: masterKey.ParentFingerprint(),
+		isPrivate:         false,
 	}
 
 	_, err = publicKey.ToWIF()
@@ -736,11 +748,11 @@ func TestDeriveTargetedErrorCases(t *testing.T) {
 	// Test derivation of hardened child from public key (should fail)
 	publicKey := &Key{
 		keyData:           masterKey.PublicKey(),
-		ChainCode:         masterKey.ChainCode,
-		Depth:             masterKey.Depth,
-		Index:             masterKey.Index,
-		ParentFingerprint: masterKey.ParentFingerprint,
-		IsPrivate:         false,
+		chainCode:         masterKey.ChainCode(),
+		depth:             masterKey.Depth(),
+		index:             masterKey.Index(),
+		parentFingerprint: masterKey.ParentFingerprint(),
+		isPrivate:         false,
 	}
 
 	_, err = publicKey.Derive(HardenedKeyStart) // 0x80000000
@@ -751,11 +763,11 @@ func TestDeriveTargetedErrorCases(t *testing.T) {
 	// Test derivation with invalid parent public key
 	invalidPublicKey := &Key{
 		keyData:           []byte("invalid"), // Invalid public key data
-		ChainCode:         masterKey.ChainCode,
-		Depth:             masterKey.Depth,
-		Index:             masterKey.Index,
-		ParentFingerprint: masterKey.ParentFingerprint,
-		IsPrivate:         false,
+		chainCode:         masterKey.ChainCode(),
+		depth:             masterKey.Depth(),
+		index:             masterKey.Index(),
+		parentFingerprint: masterKey.ParentFingerprint(),
+		isPrivate:         false,
 	}
 
 	_, err = invalidPublicKey.Derive(0)
@@ -815,7 +827,6 @@ func TestDerivePathTargetedEdgeCases(t *testing.T) {
 		expected string
 	}{
 		{"m", "m"},
-		{"/", "/"},
 		{"", ""},
 	}
 
@@ -835,11 +846,11 @@ func TestDeriveInvalidParentPublicKey(t *testing.T) {
 	// Create a key with invalid public key data
 	invalidPubKey := &Key{
 		keyData:           []byte("invalid public key data"),
-		ChainCode:         make([]byte, 32),
-		Depth:             1,
-		Index:             0,
-		ParentFingerprint: make([]byte, 4),
-		IsPrivate:         false,
+		chainCode:         make([]byte, 32),
+		depth:             1,
+		index:             0,
+		parentFingerprint: make([]byte, 4),
+		isPrivate:         false,
 	}
 
 	_, err := invalidPubKey.Derive(1)
@@ -912,11 +923,11 @@ func TestDeriveFromPublic(t *testing.T) {
 	// Convert master key to public key
 	publicKey := &Key{
 		keyData:           masterKey.PublicKey(),
-		ChainCode:         masterKey.ChainCode,
-		Depth:             masterKey.Depth,
-		Index:             masterKey.Index,
-		ParentFingerprint: masterKey.ParentFingerprint,
-		IsPrivate:         false, // This is a public key
+		chainCode:         masterKey.ChainCode(),
+		depth:             masterKey.Depth(),
+		index:             masterKey.Index(),
+		parentFingerprint: masterKey.ParentFingerprint(),
+		isPrivate:         false, // This is a public key
 	}
 
 	// Derive a non-hardened child from the public key
@@ -932,16 +943,16 @@ func TestDeriveFromPublic(t *testing.T) {
 	}
 
 	// Verify that the child key is also a public key (not private)
-	if childKey.IsPrivate {
+	if childKey.IsPrivate() {
 		t.Error("Child key derived from public key should also be public")
 	}
 
 	// Verify the child key has the correct properties
-	if childKey.Depth != 1 {
-		t.Errorf("Child key depth = %d; want 1", childKey.Depth)
+	if childKey.Depth() != 1 {
+		t.Errorf("Child key depth = %d; want 1", childKey.Depth())
 	}
-	if childKey.Index != 0 {
-		t.Errorf("Child key index = %d; want 0", childKey.Index)
+	if childKey.Index() != 0 {
+		t.Errorf("Child key index = %d; want 0", childKey.Index())
 	}
 }
 
@@ -964,11 +975,11 @@ func TestDeriveFromPublicMultipleChildren(t *testing.T) {
 	// Convert master key to public key
 	publicKey := &Key{
 		keyData:           masterKey.PublicKey(),
-		ChainCode:         masterKey.ChainCode,
-		Depth:             masterKey.Depth,
-		Index:             masterKey.Index,
-		ParentFingerprint: masterKey.ParentFingerprint,
-		IsPrivate:         false,
+		chainCode:         masterKey.ChainCode(),
+		depth:             masterKey.Depth(),
+		index:             masterKey.Index(),
+		parentFingerprint: masterKey.ParentFingerprint(),
+		isPrivate:         false,
 	}
 
 	// Test deriving multiple non-hardened children
@@ -985,19 +996,20 @@ func TestDeriveFromPublicMultipleChildren(t *testing.T) {
 			continue
 		}
 
-		if childKey.IsPrivate {
+		if childKey.IsPrivate() {
 			t.Errorf("Child key derived from public key should also be public (index %d)", index)
 		}
-		if childKey.Depth != 1 {
-			t.Errorf("Child key depth = %d; want 1 (index %d)", childKey.Depth, index)
+		if childKey.Depth() != 1 {
+			t.Errorf("Child key depth = %d; want 1 (index %d)", childKey.Depth(), index)
 		}
-		if childKey.Index != index {
-			t.Errorf("Child key index = %d; want %d", childKey.Index, index)
+		if childKey.Index() != index {
+			t.Errorf("Child key index = %d; want %d", childKey.Index(), index)
 		}
 	}
 }
 
-// TestDerivePathEmptySegments tests derivation paths with empty segments that trigger len(part) == 0
+// TestDerivePathEmptySegments verifies that derivation paths with empty
+// segments are rejected with ErrInvalidPath instead of being silently skipped.
 func TestDerivePathEmptySegments(t *testing.T) {
 	// Create a master key
 	seed, err := hex.DecodeString("000102030405060708090a0b0c0d0e0f")
@@ -1013,33 +1025,32 @@ func TestDerivePathEmptySegments(t *testing.T) {
 		t.Fatal("NewMasterKey() returned nil")
 	}
 
-	// Test cases that should trigger len(part) == 0 in DerivePath function
+	// All of these paths contain empty segments and must be rejected.
 	testCases := []struct {
 		path        string
 		description string
-		expectDepth byte // Expected depth after derivation (0 means no derivation occurred)
 	}{
-		{"/0/1", "Leading slash creates empty segment", 2},              // "/0/1" -> ["", "0", "1"] -> ["0", "1"] -> depth 2
-		{"0//1", "Consecutive slashes create empty segment", 2},         // "0//1" -> ["0", "", "1"] -> ["0", "1"] -> depth 2
-		{"0/1/", "Trailing slash creates empty segment", 2},             // "0/1/" -> ["0", "1", ""] -> ["0", "1"] -> depth 2
-		{"//0/1", "Multiple leading slashes create empty segments", 2},  // "//0/1" -> ["", "", "0", "1"] -> ["0", "1"] -> depth 2
-		{"0/1//", "Multiple trailing slashes create empty segments", 2}, // "0/1//" -> ["0", "1", "", ""] -> ["0", "1"] -> depth 2
-		{"/", "Single slash creates empty segment", 0},                  // "/" -> [""] -> [] -> no derivation, depth 0
-		{"//", "Double slash creates empty segments", 0},                // "//" -> ["", ""] -> [] -> no derivation, depth 0
+		{"/0/1", "Leading slash creates empty segment"},
+		{"0//1", "Consecutive slashes create empty segment"},
+		{"0/1/", "Trailing slash creates empty segment"},
+		{"//0/1", "Multiple leading slashes create empty segments"},
+		{"0/1//", "Multiple trailing slashes create empty segments"},
+		{"m//1", "Empty segment after prefix"},
+		{"/", "Single slash creates empty segment"},
+		{"//", "Double slash creates empty segments"},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.description, func(t *testing.T) {
 			key, err := masterKey.DerivePath(tc.path)
-			if err != nil {
-				t.Errorf("DerivePath(%s) error: %v", tc.path, err)
+			if err == nil {
+				t.Errorf("DerivePath(%s) should return ErrInvalidPath, got nil", tc.path)
 			}
-			if key == nil {
-				t.Errorf("DerivePath(%s) returned nil", tc.path)
+			if !errors.Is(err, ErrInvalidPath) {
+				t.Errorf("DerivePath(%s) error = %v; want ErrInvalidPath", tc.path, err)
 			}
-			// Check that the depth matches expectations
-			if key.Depth != tc.expectDepth {
-				t.Errorf("DerivePath(%s) depth = %d; want %d", tc.path, key.Depth, tc.expectDepth)
+			if key != nil {
+				t.Errorf("DerivePath(%s) returned non-nil key on error", tc.path)
 			}
 		})
 	}
@@ -1064,11 +1075,11 @@ func TestDerivePathHardenedFromPublic(t *testing.T) {
 	// Convert master key to public key
 	publicKey := &Key{
 		keyData:           masterKey.PublicKey(),
-		ChainCode:         masterKey.ChainCode,
-		Depth:             masterKey.Depth,
-		Index:             masterKey.Index,
-		ParentFingerprint: masterKey.ParentFingerprint,
-		IsPrivate:         false,
+		chainCode:         masterKey.ChainCode(),
+		depth:             masterKey.Depth(),
+		index:             masterKey.Index(),
+		parentFingerprint: masterKey.ParentFingerprint(),
+		isPrivate:         false,
 	}
 
 	// Test deriving hardened child from public key - this should trigger error at line 404
@@ -1151,5 +1162,262 @@ func TestDerivePathWithUppercaseM(t *testing.T) {
 	// The keys should be identical
 	if keyM.SerializedSize() != keym.SerializedSize() {
 		t.Error("Keys derived from M/ and m/ paths should have same serialized size")
+	}
+}
+
+// TestDerivePathIndexRangeErrors verifies that out-of-range indices are rejected:
+// normal indices must be < HardenedKeyStart and hardened indices must satisfy
+// val <= 0x7FFFFFFF (so that val + HardenedKeyStart never overflows uint32).
+func TestDerivePathIndexRangeErrors(t *testing.T) {
+	seed, _ := hex.DecodeString("000102030405060708090a0b0c0d0e0f")
+	masterKey, err := NewMasterKey(seed)
+	if err != nil {
+		t.Fatalf("NewMasterKey() error: %v", err)
+	}
+
+	rejected := []string{
+		"m/2147483648",     // 0x80000000 as a "normal" index: out of range
+		"m/4294967295",     // would alias to a hardened index without validation
+		"m/2147483648'",    // 0x80000000 hardened: overflows when offset is added
+		"m/4294967295'",    // far overflow
+		"M/99999999999999", // exceeds uint32 entirely
+	}
+	for _, path := range rejected {
+		_, err := masterKey.DerivePath(path)
+		if !errors.Is(err, ErrInvalidPath) {
+			t.Errorf("DerivePath(%s) error = %v; want ErrInvalidPath", path, err)
+		}
+	}
+
+	// Boundary values must still be accepted.
+	accepted := []string{"m/2147483647", "m/2147483647'", "m/0", "m/0'"}
+	for _, path := range accepted {
+		if _, err := masterKey.DerivePath(path); err != nil {
+			t.Errorf("DerivePath(%s) unexpected error: %v", path, err)
+		}
+	}
+}
+
+// TestMaxDepthExceeded verifies that derivation stops with an error instead of
+// wrapping the depth byte around at 255.
+func TestMaxDepthExceeded(t *testing.T) {
+	seed, _ := hex.DecodeString("000102030405060708090a0b0c0d0e0f")
+	key, err := NewMasterKey(seed)
+	if err != nil {
+		t.Fatalf("NewMasterKey() error: %v", err)
+	}
+
+	for i := 0; i < MaxDepth; i++ { // reach depth 255
+		key, err = key.Derive(0)
+		if err != nil {
+			t.Fatalf("Derive at depth %d error: %v", i, err)
+		}
+	}
+	if key.Depth() != MaxDepth {
+		t.Fatalf("depth = %d; want %d", key.Depth(), MaxDepth)
+	}
+
+	_, err = key.Derive(0)
+	if !errors.Is(err, ErrInvalidKey) {
+		t.Errorf("Derive beyond max depth error = %v; want ErrInvalidKey", err)
+	}
+}
+
+// TestDefensiveCopies verifies that mutating slices returned by accessors does
+// not corrupt the Key's internal state.
+func TestDefensiveCopies(t *testing.T) {
+	seed, _ := hex.DecodeString("000102030405060708090a0b0c0d0e0f")
+	masterKey, err := NewMasterKey(seed)
+	if err != nil {
+		t.Fatalf("NewMasterKey() error: %v", err)
+	}
+
+	pubFromPriv := masterKey.PublicKey()
+
+	// Build a public Key sharing nothing with masterKey's internal state.
+	publicKey := &Key{
+		keyData:           append([]byte(nil), pubFromPriv...),
+		chainCode:         masterKey.ChainCode(),
+		depth:             masterKey.Depth(),
+		index:             masterKey.Index(),
+		parentFingerprint: masterKey.ParentFingerprint(),
+		isPrivate:         false,
+	}
+
+	// Mutate everything we can get our hands on and verify isolation.
+	if cc := publicKey.ChainCode(); len(cc) > 0 {
+		cc[0] ^= 0xff
+	}
+	if pf := publicKey.ParentFingerprint(); len(pf) > 0 {
+		pf[0] ^= 0xff
+	}
+	if pk := publicKey.PublicKey(); len(pk) > 0 {
+		pk[0] ^= 0xff
+	}
+	if got := publicKey.ChainCode()[0]; got == masterKey.ChainCode()[0]^0xff {
+		t.Error("ChainCode() appears to share storage with the key")
+	}
+	wantPub := pubFromPriv
+	gotPub := publicKey.PublicKey()
+	for i := range wantPub {
+		if wantPub[i] != gotPub[i] {
+			t.Errorf("PublicKey() mutated: byte %d = %#x; want %#x", i, gotPub[i], wantPub[i])
+			break
+		}
+	}
+
+	privBytes, err := masterKey.PrivateKey()
+	if err != nil {
+		t.Fatalf("PrivateKey() error: %v", err)
+	}
+	privBytes[0] ^= 0xff
+	again, _ := masterKey.PrivateKey()
+	if again[0] != masterKey.keyData[0] {
+		t.Error("PrivateKey() mutation leaked into the Key")
+	}
+}
+
+// TestErrNotPrivateWrapping verifies that all private-key-only operations wrap
+// the sentinel ErrNotPrivate so callers can match with errors.Is.
+func TestErrNotPrivateWrapping(t *testing.T) {
+	seed, _ := hex.DecodeString("000102030405060708090a0b0c0d0e0f")
+	masterKey, err := NewMasterKey(seed)
+	if err != nil {
+		t.Fatalf("NewMasterKey() error: %v", err)
+	}
+	publicKey := &Key{
+		keyData:           masterKey.PublicKey(),
+		chainCode:         masterKey.ChainCode(),
+		depth:             masterKey.Depth(),
+		index:             masterKey.Index(),
+		parentFingerprint: masterKey.ParentFingerprint(),
+		isPrivate:         false,
+	}
+
+	checks := []struct {
+		name string
+		err  error
+	}{
+		{"PrivateKey", func() error { _, err := publicKey.PrivateKey(); return err }()},
+		{"ToECDSA", func() error { _, err := publicKey.ToECDSA(); return err }()},
+		{"PrivateKeyHex", func() error { _, err := publicKey.PrivateKeyHex(); return err }()},
+	}
+	if _, err := publicKey.ToWIF(); err != nil {
+		checks = append(checks, struct {
+			name string
+			err  error
+		}{"ToWIF", err})
+	} else {
+		t.Error("ToWIF on public key should fail")
+	}
+
+	for _, c := range checks {
+		if !errors.Is(c.err, ErrNotPrivate) {
+			t.Errorf("%s error = %v; want errors.Is(ErrNotPrivate)", c.name, c.err)
+		}
+	}
+}
+
+// TestPrivateKeyHex verifies explicit private key exposure via PrivateKeyHex.
+func TestPrivateKeyHex(t *testing.T) {
+	seed, _ := hex.DecodeString("000102030405060708090a0b0c0d0e0f")
+	masterKey, err := NewMasterKey(seed)
+	if err != nil {
+		t.Fatalf("NewMasterKey() error: %v", err)
+	}
+
+	hexStr, err := masterKey.PrivateKeyHex()
+	if err != nil {
+		t.Fatalf("PrivateKeyHex() error: %v", err)
+	}
+	if len(hexStr) != PrivateKeyLength*2 {
+		t.Errorf("PrivateKeyHex() length = %d; want %d", len(hexStr), PrivateKeyLength*2)
+	}
+	decoded, err := hex.DecodeString(hexStr)
+	if err != nil {
+		t.Fatalf("PrivateKeyHex() returned invalid hex: %v", err)
+	}
+	privBytes, _ := masterKey.PrivateKey()
+	for i := range decoded {
+		if decoded[i] != privBytes[i] {
+			t.Errorf("PrivateKeyHex()[%d] = %#x; want %#x", i, decoded[i], privBytes[i])
+		}
+	}
+}
+
+// TestB58SerializePublic verifies that B58SerializePublic produces the xpub for
+// both private and public keys, and that the two representations agree.
+func TestB58SerializePublic(t *testing.T) {
+	seed, _ := hex.DecodeString("000102030405060708090a0b0c0d0e0f")
+	masterKey, err := NewMasterKey(seed)
+	if err != nil {
+		t.Fatalf("NewMasterKey() error: %v", err)
+	}
+
+	xprv := masterKey.B58Serialize()
+	xpubFromPrivate := masterKey.B58SerializePublic()
+	if !strings.HasPrefix(xprv, "xprv") {
+		t.Errorf("B58Serialize() = %s; want xprv prefix", xprv)
+	}
+	if !strings.HasPrefix(xpubFromPrivate, "xpub") {
+		t.Errorf("B58SerializePublic() = %s; want xpub prefix", xpubFromPrivate)
+	}
+
+	publicKey := &Key{
+		keyData:           masterKey.PublicKey(),
+		chainCode:         masterKey.ChainCode(),
+		depth:             masterKey.Depth(),
+		index:             masterKey.Index(),
+		parentFingerprint: masterKey.ParentFingerprint(),
+		isPrivate:         false,
+	}
+	xpubFromPublic := publicKey.B58Serialize()
+	if xpubFromPrivate != xpubFromPublic {
+		t.Errorf("xpub mismatch:\nfrom private: %s\nfrom public:  %s", xpubFromPrivate, xpubFromPublic)
+	}
+	if publicKey.B58SerializePublic() != xpubFromPublic {
+		t.Error("B58SerializePublic on a public key should equal B58Serialize")
+	}
+}
+
+// TestToWIFNetworks verifies WIF encoding for mainnet and testnet using known
+// vectors for the private key value 1.
+func TestToWIFNetworks(t *testing.T) {
+	privOne := make([]byte, PrivateKeyLength)
+	privOne[31] = 1
+	key := &Key{
+		keyData:           append([]byte(nil), privOne...),
+		chainCode:         make([]byte, 32),
+		depth:             0,
+		index:             0,
+		parentFingerprint: []byte{0, 0, 0, 0},
+		isPrivate:         true,
+	}
+
+	mainnetWIF, err := key.ToWIF()
+	if err != nil {
+		t.Fatalf("ToWIF() error: %v", err)
+	}
+	const wantMainnet = "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn"
+	if mainnetWIF != wantMainnet {
+		t.Errorf("mainnet WIF = %s; want %s", mainnetWIF, wantMainnet)
+	}
+
+	testnetWIF, err := key.ToWIF(Testnet)
+	if err != nil {
+		t.Fatalf("ToWIF(Testnet) error: %v", err)
+	}
+	const wantTestnet = "cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87JcbXMTcA"
+	if testnetWIF != wantTestnet {
+		t.Errorf("testnet WIF = %s; want %s", testnetWIF, wantTestnet)
+	}
+
+	// Explicit Mainnet must match the default.
+	if explicit, _ := key.ToWIF(Mainnet); explicit != mainnetWIF {
+		t.Error("explicit Mainnet WIF differs from default ToWIF()")
+	}
+
+	if _, err := key.ToWIF(Network(42)); !errors.Is(err, ErrInvalidNetwork) {
+		t.Errorf("ToWIF(Network(42)) error = %v; want ErrInvalidNetwork", err)
 	}
 }

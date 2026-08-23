@@ -9,7 +9,10 @@
 //   - Deriving keys using derivation paths
 //   - Support for BIP44 standard paths
 //   - Serialization to Base58Check format (xprv/xpub)
-//   - Conversion to Wallet Import Format (WIF)
+//   - Conversion to Wallet Import Format (WIF) for mainnet and testnet
+//
+// Key values are immutable once created; all accessor methods that return
+// byte slices return defensive copies, and String never reveals key material.
 //
 // For more information, see:
 //   - https://github.com/bitcoin/bips/blob/master/bip-0032.mediawiki
@@ -17,20 +20,23 @@
 package hdwallet
 
 import (
-	"crypto/ecdsa" // Added for ToECDSA method
+	"crypto/ecdsa"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
-	"strconv" // Added for DerivePath parsing
-	"strings" // Added for path parsing
+	"strconv"
+	"strings"
 
 	"github.com/btcsuite/btcd/btcec/v2"       // Added btcec/v2
 	"github.com/btcsuite/btcd/btcutil/base58" // Will use base58.Encode only
 	"golang.org/x/crypto/ripemd160"
+
+	secp256k1 "github.com/decred/dcrd/dcrec/secp256k1/v4"
 )
 
 const (
@@ -45,6 +51,25 @@ const (
 
 	// PrivateKeyLength is the length of a private key
 	PrivateKeyLength = 32
+
+	// MaxDepth is the maximum derivation depth representable in BIP32 (depth is a single byte).
+	MaxDepth = 255
+
+	// extendedKeyPayloadLength is the length of the extended key payload before checksum:
+	// 4 bytes version + 1 byte depth + 4 bytes parent fingerprint + 4 bytes child number +
+	// 32 bytes chain code + 33 bytes key data.
+	extendedKeyPayloadLength = 78
+)
+
+// Network identifies the Bitcoin network used for WIF encoding.
+type Network byte
+
+const (
+	// Mainnet is the Bitcoin main network (WIF prefix 0x80).
+	Mainnet Network = iota
+
+	// Testnet is the Bitcoin test network (WIF prefix 0xEF).
+	Testnet
 )
 
 var (
@@ -60,32 +85,70 @@ var (
 	// ErrInvalidPath is returned when a derivation path is invalid
 	ErrInvalidPath = errors.New("hdwallet: invalid derivation path")
 
-	// ErrInvalidCurve is returned when the curve is invalid
-	ErrInvalidCurve = errors.New("hdwallet: invalid curve")
+	// ErrNotPrivate is returned when an operation that requires a private key
+	// is performed on a public key
+	ErrNotPrivate = errors.New("hdwallet: key is not a private key")
+
+	// ErrInvalidNetwork is returned when an unknown network is requested
+	ErrInvalidNetwork = errors.New("hdwallet: invalid network")
 )
 
 // Key represents a BIP32 hierarchical deterministic wallet key.
 // It contains all the information needed to derive child keys and serialize
 // the key in various formats.
+//
+// A Key is immutable after creation. The internal fields are unexported; use
+// the accessor methods (ChainCode, Depth, Index, ParentFingerprint, IsPrivate,
+// PublicKey, PrivateKey) to read them. All byte-slice accessors return
+// defensive copies, so mutating a returned slice never affects the Key.
 type Key struct {
 	// keyData holds the actual key bytes. It can be a 33-byte compressed public key
-	// or a 32-byte private key, distinguished by the IsPrivate field.
+	// or a 32-byte private key, distinguished by the isPrivate field.
 	keyData []byte
 
-	// ChainCode is the 32-byte chain code used in key derivation.
-	ChainCode []byte
+	// chainCode is the 32-byte chain code used in key derivation.
+	chainCode []byte
 
-	// Depth is the key derivation depth (0 for master key).
-	Depth byte
+	// depth is the key derivation depth (0 for master key).
+	depth byte
 
-	// Index is the child index of this key (0x80000000 or higher for hardened keys).
-	Index uint32
+	// index is the child index of this key (0x80000000 or higher for hardened keys).
+	index uint32
 
-	// ParentFingerprint is the first 4 bytes of the parent key's hash.
-	ParentFingerprint []byte
+	// parentFingerprint is the first 4 bytes of the parent key's hash.
+	parentFingerprint []byte
 
-	// IsPrivate indicates whether this Key holds a private key (true) or a public key (false).
-	IsPrivate bool
+	// isPrivate indicates whether this Key holds a private key (true) or a public key (false).
+	isPrivate bool
+}
+
+// ChainCode returns a copy of the 32-byte chain code used in key derivation.
+func (k *Key) ChainCode() []byte {
+	out := make([]byte, len(k.chainCode))
+	copy(out, k.chainCode)
+	return out
+}
+
+// Depth returns the key derivation depth (0 for master key).
+func (k *Key) Depth() byte {
+	return k.depth
+}
+
+// Index returns the child index of this key (HardenedKeyStart or higher for hardened keys).
+func (k *Key) Index() uint32 {
+	return k.index
+}
+
+// ParentFingerprint returns a copy of the first 4 bytes of the parent key's hash.
+func (k *Key) ParentFingerprint() []byte {
+	out := make([]byte, len(k.parentFingerprint))
+	copy(out, k.parentFingerprint)
+	return out
+}
+
+// IsPrivate reports whether this Key holds a private key (true) or a public key (false).
+func (k *Key) IsPrivate() bool {
+	return k.isPrivate
 }
 
 // NewMasterKey creates a new master key from a seed according to the BIP32 specification.
@@ -128,26 +191,21 @@ func NewMasterKey(seed []byte) (*Key, error) {
 
 	key := &Key{
 		keyData:           IL,
-		ChainCode:         IR,
-		Depth:             0x00,
-		Index:             0x00000000,
-		ParentFingerprint: []byte{0x00, 0x00, 0x00, 0x00},
-		IsPrivate:         true,
+		chainCode:         IR,
+		depth:             0x00,
+		index:             0x00000000,
+		parentFingerprint: []byte{0x00, 0x00, 0x00, 0x00},
+		isPrivate:         true,
 	}
 
 	return key, nil
 }
 
-// PublicKey returns the compressed public key for this key.
-// If the key is already a public key, it returns the keyData directly.
-// If the key is a private key, it derives and returns the corresponding compressed public key.
-// This method ensures that a 33-byte compressed public key is always returned.
-//
-// Returns:
-//
-//	[]byte: The 33-byte compressed public key.
-func (k *Key) PublicKey() []byte {
-	if !k.IsPrivate {
+// pubKeyBytes returns the compressed public key bytes without copying.
+// For a public Key this is the internal slice and MUST NOT be mutated;
+// callers that expose it externally must copy first.
+func (k *Key) pubKeyBytes() []byte {
+	if !k.isPrivate {
 		return k.keyData
 	}
 
@@ -157,18 +215,52 @@ func (k *Key) PublicKey() []byte {
 	return pubKey
 }
 
-// PrivateKey returns the raw 32-byte private key bytes if this Key is a private key.
-// This method explicitly indicates that the key is intended for private operations.
+// PublicKey returns the compressed public key for this key.
+// If the key is already a public key, it returns a copy of the key data.
+// If the key is a private key, it derives and returns the corresponding compressed public key.
+// This method ensures that a 33-byte compressed public key is always returned.
+// The returned slice is a defensive copy; mutating it does not affect the Key.
+//
+// Returns:
+//
+//	[]byte: The 33-byte compressed public key.
+func (k *Key) PublicKey() []byte {
+	pubKey := k.pubKeyBytes()
+	out := make([]byte, len(pubKey))
+	copy(out, pubKey)
+	return out
+}
+
+// PrivateKey returns a copy of the raw 32-byte private key bytes if this Key is
+// a private key. Mutating the returned slice does not affect the Key.
 //
 // Returns:
 //
 //	[]byte: The 32-byte private key.
-//	error: An error if the Key is not a private key (i.e., IsPrivate is false).
+//	error: ErrNotPrivate if the Key holds a public key.
 func (k *Key) PrivateKey() ([]byte, error) {
-	if !k.IsPrivate {
-		return nil, fmt.Errorf("hdwallet: Key is not a private key")
+	if !k.isPrivate {
+		return nil, fmt.Errorf("hdwallet: cannot return private key bytes: %w", ErrNotPrivate)
 	}
-	return k.keyData, nil
+	out := make([]byte, len(k.keyData))
+	copy(out, k.keyData)
+	return out, nil
+}
+
+// PrivateKeyHex returns the hex-encoded private key of this Key.
+// Unlike String, this method deliberately exposes secret key material and must
+// only be called when it is actually needed (e.g. import into another wallet).
+//
+// Returns:
+//
+//	string: The 64-character hex-encoded private key.
+//	error: ErrNotPrivate if the Key holds a public key.
+func (k *Key) PrivateKeyHex() (string, error) {
+	privKeyBytes, err := k.PrivateKey()
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(privKeyBytes), nil
 }
 
 // ToECDSA converts the private key to a standard *ecdsa.PrivateKey object.
@@ -178,10 +270,10 @@ func (k *Key) PrivateKey() ([]byte, error) {
 // Returns:
 //
 //	*ecdsa.PrivateKey: The standard library ECDSA private key.
-//	error: An error if the Key is not a private key or if the conversion fails.
+//	error: ErrNotPrivate if the Key holds a public key, or if the conversion fails.
 func (k *Key) ToECDSA() (*ecdsa.PrivateKey, error) {
-	if !k.IsPrivate {
-		return nil, fmt.Errorf("hdwallet: cannot convert public Key to ECDSA private key")
+	if !k.isPrivate {
+		return nil, fmt.Errorf("hdwallet: cannot convert public key to ECDSA private key: %w", ErrNotPrivate)
 	}
 	privKey, _ := btcec.PrivKeyFromBytes(k.keyData)
 	return privKey.ToECDSA(), nil
@@ -224,6 +316,10 @@ func (k *Key) Fingerprint() []byte {
 //   - Data = 0x00 || ser256(kpar) || ser32(i)
 //   - Uses the parent's private key and can only be done with private keys
 //
+// Per BIP32, a derived index whose IL >= n or whose resulting key is zero should
+// be skipped in favor of the next index; this implementation instead returns
+// ErrInvalidKey for such astronomically improbable cases.
+//
 // Parameters:
 //
 //	index: The child index to derive. Use HardenedKeyStart (0x80000000) or higher for hardened keys
@@ -232,15 +328,20 @@ func (k *Key) Fingerprint() []byte {
 //
 //	*Key: The derived child key
 //	error: ErrDerivingHardenedFromPublic if trying to derive a hardened child from a public key,
-//	       or ErrInvalidKey if the derived key is invalid
+//	       or ErrInvalidKey if the derived key would be invalid or the max depth is exceeded
 func (k *Key) Derive(index uint32) (*Key, error) {
+	// BIP32 depth is a single byte; refuse to wrap around at the maximum depth.
+	if k.depth == MaxDepth {
+		return nil, fmt.Errorf("%w: maximum derivation depth (%d) exceeded", ErrInvalidKey, MaxDepth)
+	}
+
 	// Prepare the data to be hashed
 	var data []byte
 
 	// Hardened child (i >= 0x80000000)
 	if index >= HardenedKeyStart {
 		// If parent is public, cannot derive hardened child
-		if !k.IsPrivate {
+		if !k.isPrivate {
 			return nil, ErrDerivingHardenedFromPublic
 		}
 		// Data = 0x00 || ser256(kpar) || ser32(i)
@@ -257,7 +358,7 @@ func (k *Key) Derive(index uint32) (*Key, error) {
 	}
 
 	// Calculate I = HMAC-SHA512(Key = cpar, Data = Data)
-	h := hmac.New(sha512.New, k.ChainCode)
+	h := hmac.New(sha512.New, k.chainCode)
 	h.Write(data)
 	I := h.Sum(nil)
 
@@ -265,31 +366,33 @@ func (k *Key) Derive(index uint32) (*Key, error) {
 	IL := I[:32]
 	IR := I[32:]
 
-	// Parse IL as a 256-bit integer
-	ilInt := new(big.Int).SetBytes(IL)
-
-	// Check if IL is valid (IL < n)
-	// This should theoretically not happen with HMAC-SHA512 output
-	if ilInt.Cmp(btcec.S256().N) >= 0 {
-		return nil, ErrInvalidKey // Or, per spec, increment index and try again
-	}
-
 	var childKeyBytes []byte
 	var isPrivateChild bool
 
-	if k.IsPrivate {
+	if k.isPrivate {
 		// Private parent key -> private child key
 		// k_i = (IL + k_par) mod n
-		parentPrivKeyInt := new(big.Int).SetBytes(k.keyData) // k.keyData is parent private key
-		childPrivKeyInt := new(big.Int).Add(ilInt, parentPrivKeyInt)
-		childPrivKeyInt.Mod(childPrivKeyInt, btcec.S256().N) // mod n
+		//
+		// ModNScalar performs the modular reduction and zero detection in
+		// constant time with respect to the secret scalars.
+		var ilScalar, parentScalar secp256k1.ModNScalar
+		// SetByteSlice reports overflow when the input is >= n; per BIP32 such
+		// an IL should be skipped, but we surface it as an error instead.
+		if overflow := ilScalar.SetByteSlice(IL); overflow {
+			return nil, ErrInvalidKey
+		}
+		parentScalar.SetByteSlice(k.keyData) // validated at construction; cannot overflow
+		ilScalar.Add(&parentScalar)
 
-		// Check if child private key is valid (0 < childPrivKeyInt < n)
-		if childPrivKeyInt.Cmp(big.NewInt(0)) == 0 || childPrivKeyInt.Cmp(btcec.S256().N) >= 0 {
-			return nil, ErrInvalidKey // Or, per spec, increment index and try again
+		// Check if child private key is valid (0 < childPrivKeyInt < n);
+		// Add already reduced mod n so IsZero covers both failure modes.
+		if ilScalar.IsZero() {
+			return nil, ErrInvalidKey
 		}
 
-		childKeyBytes = childPrivKeyInt.FillBytes(make([]byte, PrivateKeyLength)) // Pad to 32 bytes
+		var fixed [PrivateKeyLength]byte
+		ilScalar.PutBytes(&fixed)
+		childKeyBytes = fixed[:]
 		isPrivateChild = true
 	} else {
 		// Public parent key -> public child key (only for non-hardened children)
@@ -325,11 +428,11 @@ func (k *Key) Derive(index uint32) (*Key, error) {
 	// Create the child key
 	child := &Key{
 		keyData:           childKeyBytes,
-		ChainCode:         IR,
-		Depth:             k.Depth + 1,
-		Index:             index,
-		ParentFingerprint: k.Fingerprint(),
-		IsPrivate:         isPrivateChild,
+		chainCode:         IR,
+		depth:             k.depth + 1,
+		index:             index,
+		parentFingerprint: k.Fingerprint(),
+		isPrivate:         isPrivateChild,
 	}
 
 	return child, nil
@@ -344,7 +447,17 @@ func (k *Key) Derive(index uint32) (*Key, error) {
 //   - 0: Change chain (0 for external, 1 for internal)
 //   - 0: Address index
 //
-// Hardened indices are denoted with either an apostrophe (') or 'H'.
+// Hardened indices are denoted with an apostrophe ('), 'H', or 'h' suffix.
+// The prefixes "m/" and "M/" are accepted; the bare paths "", "m" and "M"
+// return the receiver unchanged.
+//
+// The path grammar is strict:
+//   - every segment between slashes must be non-empty ("m//0", "m/0/", "/0"
+//     are rejected),
+//   - normal indices must be in [0, 2147483647],
+//   - hardened indices must be in [0', 2147483647'].
+//
+// Any violation returns ErrInvalidPath.
 //
 // Parameters:
 //
@@ -355,50 +468,50 @@ func (k *Key) Derive(index uint32) (*Key, error) {
 //	*Key: The derived child key at the specified path
 //	error: ErrInvalidPath for invalid path formats, or errors from the Derive method
 func (k *Key) DerivePath(path string) (*Key, error) {
-	if path == "m" || path == "/" || path == "" {
+	// Master-only paths return the receiver itself.
+	if path == "" || path == "m" || path == "M" {
 		return k, nil
 	}
 
-	// Split the path
-	parts := []string{}
-	// Check for "m/" prefix only if it's the master path
-	if strings.HasPrefix(path, "m/") {
-		path = path[2:]
-	} else if strings.HasPrefix(path, "M/") { // BIP32 often uses M for master public, handle that too
-		path = path[2:]
+	// Strip an optional leading "m/" or "M/" prefix.
+	rest := path
+	if strings.HasPrefix(rest, "m/") || strings.HasPrefix(rest, "M/") {
+		rest = rest[2:]
 	}
 
-	// Split by "/"
-	splitParts := strings.Split(path, "/")
-	for _, part := range splitParts {
-		if len(part) == 0 {
-			continue
-		}
-		parts = append(parts, part)
-	}
-
-	// Derive each part
 	key := k
-	for _, part := range parts {
-		var index uint32
-		if strings.HasSuffix(part, "'") || strings.HasSuffix(part, "H") { // Check for hardened keys
-			// Hardened key
-			parsedPart := strings.TrimSuffix(strings.TrimSuffix(part, "H"), "'")
-			val, err := strconv.ParseUint(parsedPart, 10, 32)
-			if err != nil {
-				return nil, fmt.Errorf("%w: invalid hardened child index '%s'", ErrInvalidPath, part)
-			}
-			index = uint32(val) + HardenedKeyStart
-		} else {
-			// Normal key
-			val, err := strconv.ParseUint(part, 10, 32)
-			if err != nil {
-				return nil, fmt.Errorf("%w: invalid child index '%s'", ErrInvalidPath, part)
-			}
-			index = uint32(val)
+	for _, segment := range strings.Split(rest, "/") {
+		if segment == "" {
+			return nil, fmt.Errorf("%w: empty path segment in %q", ErrInvalidPath, path)
 		}
 
-		child, err := key.Derive(index)
+		hardened := false
+		body := segment
+		switch last := segment[len(segment)-1]; last {
+		case '\'', 'H', 'h':
+			hardened = true
+			body = segment[:len(segment)-1]
+		}
+
+		val, err := strconv.ParseUint(body, 10, 32)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid child index %q", ErrInvalidPath, segment)
+		}
+
+		if hardened {
+			// val + HardenedKeyStart must stay within uint32.
+			if val > HardenedKeyStart-1 {
+				return nil, fmt.Errorf("%w: hardened child index %q out of range [0, 2147483647]", ErrInvalidPath, segment)
+			}
+			val += HardenedKeyStart
+		} else {
+			// Normal child indices live below the hardened boundary.
+			if val >= HardenedKeyStart {
+				return nil, fmt.Errorf("%w: child index %q out of range [0, 2147483647]", ErrInvalidPath, segment)
+			}
+		}
+
+		child, err := key.Derive(uint32(val))
 		if err != nil {
 			return nil, err
 		}
@@ -408,14 +521,15 @@ func (k *Key) DerivePath(path string) (*Key, error) {
 	return key, nil
 }
 
-// String returns a human-readable string representation of the key.
-// It displays the type of key (private or public) along with its key data and chain code.
-// This method is primarily intended for debugging and logging purposes.
+// String returns a human-readable representation of the key containing only
+// non-secret metadata: key kind, depth, index, fingerprint and parent
+// fingerprint. Secret key material is intentionally excluded so that Keys are
+// safe to log; use PrivateKeyHex to explicitly obtain the private key.
 func (k *Key) String() string {
-	if k.IsPrivate {
-		return fmt.Sprintf("Private Key: %x, Chain Code: %x", k.keyData, k.ChainCode)
-	}
-	return fmt.Sprintf("Public Key: %x, Chain Code: %x", k.keyData, k.ChainCode)
+	return fmt.Sprintf("hdwallet.Key{private:%t, depth:%d, index:%d, fingerprint:%s, parentFingerprint:%s}",
+		k.isPrivate, k.depth, k.index,
+		hex.EncodeToString(k.Fingerprint()),
+		hex.EncodeToString(k.parentFingerprint))
 }
 
 // SerializedSize returns the size in bytes of the serialized extended key.
@@ -429,62 +543,21 @@ func (k *Key) String() string {
 //   - 33 bytes: key data (public key or 0x00 + private key)
 func (k *Key) SerializedSize() int {
 	// Both private and public extended keys have the same serialized size
-	return 78 // 4 + 1 + 4 + 4 + 32 + 33 = 78 bytes
+	return extendedKeyPayloadLength
 }
 
-// B58Serialize serializes the extended key into a Base58Check-encoded string.
-// If isPublic is true, it serializes the extended public key; otherwise, it serializes the extended private key.
-// The serialized format follows the BIP32 specification with version bytes:
-//   - xprv prefix for private keys (0x0488ADE4)
-//   - xpub prefix for public keys (0x0488B21E)
-//
-// Parameters:
-//
-//	isPublic: If true, serialize as extended public key; if false, serialize as extended private key
-//
-// Returns:
-//
-//	Base58Check-encoded string representation of the extended key
-func (k *Key) B58Serialize(isPublic bool) string {
-	// 4 bytes: version bytes
-	// mainnet: 0x0488B21E public, 0x0488ADE4 private
-	var versionBytes []byte
-	if isPublic {
-		versionBytes = []byte{0x04, 0x88, 0xB2, 0x1E} // xpub
-	} else {
-		versionBytes = []byte{0x04, 0x88, 0xAD, 0xE4} // xprv
-	}
-
-	// 1 byte: depth
-	depth := []byte{k.Depth}
-
-	// 4 bytes: the fingerprint of the parent's key (0x00000000 if master key)
-	parentFingerprint := k.ParentFingerprint
-
-	// 4 bytes: child number.
+// b58Serialize encodes a 78-byte BIP32 payload with the given version prefix
+// into a Base58Check string.
+func (k *Key) b58Serialize(version []byte, keyData []byte) string {
+	// Concatenate all parts into the 78-byte payload
+	payload := make([]byte, 0, extendedKeyPayloadLength)
+	payload = append(payload, version...)
+	payload = append(payload, k.depth)
+	payload = append(payload, k.parentFingerprint...)
 	childIndex := make([]byte, 4)
-	binary.BigEndian.PutUint32(childIndex, k.Index)
-
-	// 32 bytes: the chain code
-	chainCode := k.ChainCode
-
-	// 33 bytes: the public key or private key data
-	var keyData []byte
-	if isPublic {
-		keyData = k.PublicKey()
-	} else {
-		keyData = make([]byte, 33)
-		keyData[0] = 0x00 // Private key prefix
-		copy(keyData[1:], k.keyData)
-	}
-
-	// Concatenate all parts into a 78-byte payload
-	payload := make([]byte, 0, 78)
-	payload = append(payload, versionBytes...)
-	payload = append(payload, depth...)
-	payload = append(payload, parentFingerprint...)
+	binary.BigEndian.PutUint32(childIndex, k.index)
 	payload = append(payload, childIndex...)
-	payload = append(payload, chainCode...)
+	payload = append(payload, k.chainCode...)
 	payload = append(payload, keyData...)
 
 	// Double SHA256 checksum
@@ -499,27 +572,74 @@ func (k *Key) B58Serialize(isPublic bool) string {
 	return base58.Encode(finalData)
 }
 
+// B58Serialize serializes the extended key into a Base58Check-encoded string,
+// choosing the format from the key's own state:
+//   - private keys produce xprv (version 0x0488ADE4),
+//   - public keys produce xpub (version 0x0488B21E).
+//
+// Use B58SerializePublic to obtain an xpub regardless of the key type.
+//
+// Returns:
+//
+//	Base58Check-encoded string representation of the extended key
+func (k *Key) B58Serialize() string {
+	if !k.isPrivate {
+		return k.b58Serialize([]byte{0x04, 0x88, 0xB2, 0x1E}, k.pubKeyBytes())
+	}
+	// 33 bytes: 0x00-prefixed private key data
+	keyData := make([]byte, PublicKeyCompressedLength)
+	copy(keyData[1:], k.keyData)
+	return k.b58Serialize([]byte{0x04, 0x88, 0xAD, 0xE4}, keyData)
+}
+
+// B58SerializePublic serializes the extended PUBLIC key into a Base58Check-encoded
+// string (xpub, version 0x0488B21E) regardless of whether this Key is private or
+// public. For a private key this derives the corresponding public key via an
+// elliptic-curve point multiplication — an extended public key is not obtained by
+// swapping the version prefix of an xprv.
+//
+// Returns:
+//
+//	Base58Check-encoded string representation of the extended public key
+func (k *Key) B58SerializePublic() string {
+	return k.b58Serialize([]byte{0x04, 0x88, 0xB2, 0x1E}, k.pubKeyBytes())
+}
+
 // ToWIF converts a private key to Wallet Import Format (WIF).
 // WIF is a format for encoding Bitcoin private keys that includes
 // a version byte, the private key, and a checksum.
 //
-// This method only works on private keys. Attempting to convert
-// a public key will return an error.
+// An optional network may be supplied; omitting it selects Mainnet.
+// Testnet WIF strings start with 'c', mainnet compressed WIFs with 'K' or 'L'.
 //
 // Returns:
 //
-//	string: The WIF-encoded private key with a '5' prefix for mainnet
-//	error:  An error if the key is not a private key
-func (k *Key) ToWIF() (string, error) {
-	if !k.IsPrivate {
-		return "", fmt.Errorf("cannot convert public key to WIF")
+//	string: The WIF-encoded private key
+//	error:  ErrNotPrivate if the key is not private, or ErrInvalidNetwork for unknown networks
+func (k *Key) ToWIF(network ...Network) (string, error) {
+	if !k.isPrivate {
+		return "", fmt.Errorf("hdwallet: cannot convert public key to WIF: %w", ErrNotPrivate)
 	}
 
-	// For mainnet Bitcoin, the prefix is 0x80.
-	// For compressed WIF, append 0x01.
-	// This assumes the public key is compressed, which is standard for BIP44.
+	net := Mainnet
+	if len(network) > 0 {
+		net = network[0]
+	}
+
+	var prefix byte
+	switch net {
+	case Mainnet:
+		prefix = 0x80
+	case Testnet:
+		prefix = 0xEF
+	default:
+		return "", fmt.Errorf("%w: network value %d", ErrInvalidNetwork, byte(net))
+	}
+
+	// The version byte is followed by the private key and, because BIP32 keys
+	// always correspond to compressed public keys, the 0x01 suffix.
 	wifBytes := make([]byte, 0, PrivateKeyLength+2)
-	wifBytes = append(wifBytes, 0x80) // Mainnet prefix
+	wifBytes = append(wifBytes, prefix)
 	wifBytes = append(wifBytes, k.keyData...)
 	wifBytes = append(wifBytes, 0x01) // Compressed public key marker
 

@@ -6,12 +6,14 @@ import (
 
 // TestCompatibilityFunctions tests that our compatibility functions work as expected
 func TestCompatibilityFunctions(t *testing.T) {
-	// Test that EntropyFromMnemonic works the same as MnemonicToByteArray
+	// Test that EntropyFromMnemonic matches the raw=true variant of
+	// MnemonicToByteArray, mirroring go-bip39 where EntropyFromMnemonic returns
+	// the original entropy (not the default checksummed form).
 	mnemonic := "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
 
-	entropy1, err1 := MnemonicToByteArray(mnemonic)
-	if err1 != nil {
-		t.Errorf("MnemonicToByteArray failed: %v", err1)
+	rawEntropy, err := MnemonicToByteArray(mnemonic, true)
+	if err != nil {
+		t.Errorf("MnemonicToByteArray(raw=true) failed: %v", err)
 	}
 
 	entropy2, err2 := EntropyFromMnemonic(mnemonic)
@@ -19,8 +21,8 @@ func TestCompatibilityFunctions(t *testing.T) {
 		t.Errorf("EntropyFromMnemonic failed: %v", err2)
 	}
 
-	if string(entropy1) != string(entropy2) {
-		t.Error("EntropyFromMnemonic and MnemonicToByteArray should return the same result")
+	if string(rawEntropy) != string(entropy2) {
+		t.Error("EntropyFromMnemonic and MnemonicToByteArray(raw=true) should return the same result")
 	}
 
 	// Test that GetWordList returns our wordlist

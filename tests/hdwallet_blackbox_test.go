@@ -161,11 +161,11 @@ func TestBIP32Vectors(t *testing.T) {
 					return
 				}
 
-				if derivedKey.B58Serialize(true) != d.ExtPub {
-					t.Errorf("Derived ExtPub for %s = %s; want %s", testName, derivedKey.B58Serialize(true), d.ExtPub)
+				if derivedKey.B58SerializePublic() != d.ExtPub {
+					t.Errorf("Derived ExtPub for %s = %s; want %s", testName, derivedKey.B58SerializePublic(), d.ExtPub)
 				}
-				if derivedKey.B58Serialize(false) != d.ExtPrv {
-					t.Errorf("Derived ExtPrv for %s = %s; want %s", testName, derivedKey.B58Serialize(false), d.ExtPrv)
+				if derivedKey.B58Serialize() != d.ExtPrv {
+					t.Errorf("Derived ExtPrv for %s = %s; want %s", testName, derivedKey.B58Serialize(), d.ExtPrv)
 				}
 			})
 		}

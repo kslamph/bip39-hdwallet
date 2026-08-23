@@ -77,13 +77,22 @@ func TestBIP39BlackboxVectors(t *testing.T) {
 						t.Errorf("NewMnemonic(%s) = %s; want %s", tc.Entropy, mnemonic, tc.Mnemonic)
 					}
 
-					// Test MnemonicToByteArray
-					decodedEntropy, err := bip39.MnemonicToByteArray(tc.Mnemonic)
+					// Test MnemonicToByteArray: raw=true returns the original entropy.
+					decodedEntropy, err := bip39.MnemonicToByteArray(tc.Mnemonic, true)
 					if err != nil {
 						t.Errorf("MnemonicToByteArray(%s) error: %v", tc.Mnemonic, err)
 					}
 					if !bytes.Equal(decodedEntropy, entropyBytes) {
 						t.Errorf("MnemonicToByteArray(%s) = %x; want %s", tc.Mnemonic, decodedEntropy, tc.Entropy)
+					}
+					// Default call returns the go-bip39-compatible checksummed form
+					// (one byte longer than the raw entropy).
+					packed, err := bip39.MnemonicToByteArray(tc.Mnemonic)
+					if err != nil {
+						t.Errorf("MnemonicToByteArray(%s) error: %v", tc.Mnemonic, err)
+					}
+					if len(packed) != len(entropyBytes)+1 {
+						t.Errorf("MnemonicToByteArray(%s) default length = %d; want %d", tc.Mnemonic, len(packed), len(entropyBytes)+1)
 					}
 
 					// Test NewSeed with empty passphrase (as per BIP39 test vectors imply)
