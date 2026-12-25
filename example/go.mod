@@ -5,13 +5,13 @@ go 1.26.10
 replace github.com/kslamph/bip39-hdwallet => ../.
 
 require (
-	github.com/ethereum/go-ethereum v1.17.11
-	github.com/kslamph/bip39-hdwallet v0.0.0-00010101000000-000000000000
+	github.com/ethereum/go-ethereum v1.17.12
+	github.com/kslamph/bip39-hdwallet v1.1.1
 )
 
 require (
-	github.com/0xPolygonHermez/zisk/ziskasm/lang/go v0.0.0-20261103142117-f557332704da // indirect
-	github.com/ProjectZKM/Ziren/crates/go-runtime/zkvm_runtime v0.0.0-20251001021608-1fe7b43fc4d6 // indirect
+	github.com/0xPolygonHermez/zisk/ziskasm/lang/go v0.0.0-20261221173718-0df6719f9911 // indirect
+	github.com/ProjectZKM/Ziren/crates/go-runtime/zkvm_runtime v0.0.0-20261225084251-1e4e4ec775c4 // indirect
 	github.com/btcsuite/btcd/btcec/v2 v2.5.1 // indirect
 	github.com/btcsuite/btcd/btcutil v1.2.0 // indirect
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1 // indirect
