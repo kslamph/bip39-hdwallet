@@ -25,6 +25,6 @@ jobs:
       run: go test -coverprofile=coverage.txt -coverpkg=./bip39,./hdwallet,./tests ./...
 
     - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@v5
+      uses: codecov/codecov-action@v6
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
