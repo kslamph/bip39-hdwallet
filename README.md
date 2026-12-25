@@ -1,8 +1,10 @@
 # BIP39 and HD Wallet Implementation
 
-[![GoDoc](https://godoc.org/github.com/kslamph/bip39-hdwallet?status.svg)](https://godoc.org/github.com/kslamph/bip39-hdwallet)
-[![Go Report Card](https://goreportcard.com/badge/github.com/kslamph/bip39-hdwallet)](https://goreportcard.com/report/github.com/kslamph/bip39-hdwallet)
+[![Go Reference](https://pkg.go.dev/badge/github.com/kslamph/bip39-hdwallet.svg)](https://pkg.go.dev/github.com/kslamph/bip39-hdwallet)
 [![codecov](https://codecov.io/gh/kslamph/bip39-hdwallet/branch/main/graph/badge.svg)](https://codecov.io/gh/kslamph/bip39-hdwallet)
+[![tests](https://github.com/kslamph/bip39-hdwallet/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/kslamph/bip39-hdwallet/actions/workflows/test.yml)
+[![checks](https://github.com/kslamph/bip39-hdwallet/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/kslamph/bip39-hdwallet/actions/workflows/checks.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
 This repository contains Go implementations of BIP39 (mnemonic codes) and BIP32/BIP44 (hierarchical deterministic wallets).
 
